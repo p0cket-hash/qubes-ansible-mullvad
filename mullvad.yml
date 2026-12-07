@@ -1,0 +1,406 @@
+---
+- name: Provision the Mullvad gateway
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    region_file: "{{ playbook_dir }}/.mullvad-region"
+    region_order: [sto, ams, fra, lon, nyc, tyo]
+    relay_catalog:
+      sto: {"label": "Stockholm, Sweden", "host": "se-sto-wg-001", "ip": "185.195.233.76", "key": "MkP/Jytkg51/Y/EostONjIN6YaFRpsAYiNKMX27/CAY="}
+      ams: {"label": "Amsterdam, Netherlands", "host": "nl-ams-wg-004", "ip": "193.32.249.69", "key": "hnRyse6QxPPcZOoSwRsHUtK1W+APWXnIoaDTmH6JsHQ="}
+      fra: {"label": "Frankfurt, Germany", "host": "de-fra-wg-001", "ip": "185.213.155.73", "key": "HQHCrq4J6bSpdW1fI5hR/bvcrYa6HgGgwaa5ZY749ik="}
+      lon: {"label": "London, UK", "host": "gb-lon-wg-001", "ip": "141.98.252.67", "key": "IJJe0TQtuQOyemL4IZn6oHEsMKSPqOuLfD5HoAWEPTY="}
+      nyc: {"label": "New York, USA", "host": "us-nyc-wg-001", "ip": "23.165.56.3", "key": "8kBm0P9xz3cXVn3so1czm5mLv0dEcrM6vFCOlozQ7Hk="}
+      tyo: {"label": "Tokyo, Japan", "host": "jp-tyo-wg-101", "ip": "185.254.75.2", "key": "6z28fUbtoFJxrJakAUgKEvv/NJ9fc7O79FsdE1tsMgY="}
+  tasks:
+    - name: Set gateway name for provisioning and later local enrollment
+      ansible.builtin.set_fact:
+        vpn_target_name: "{{ mullvad_gateway | default('sys-mullvad-vpn') }}"
+
+    - name: Check the target is distinct from the controller, template and upstream
+      ansible.builtin.assert:
+        that:
+          - vpn_target_name is match('^[a-zA-Z][a-zA-Z0-9-]{0,30}$')
+          - vpn_target_name not in ['localhost', 'dom0', 'vault', mullvad_template | default('fedora-44-xfce'), mullvad_netvm | default('sys-firewall')]
+
+    - name: Check for a saved exit city
+      ansible.builtin.stat:
+        path: "{{ region_file }}"
+      register: region_state
+
+    - name: Read current preference (Stockholm on first run)
+      ansible.builtin.set_fact:
+        current_city: "{{ (lookup('ansible.builtin.file', region_file) | trim) if region_state.stat.exists else 'sto' }}"
+
+    - name: Pick a Mullvad exit city
+      ansible.builtin.pause:
+        prompt: |-
+          Current choice: {{ relay_catalog.get(current_city, {}).get('label', 'unknown') }}
+          {% for city in region_order %}
+          {{ loop.index }}. {{ relay_catalog[city].label }} ({{ city }})
+          {% endfor %}
+          Enter a number or city code, or press Enter to keep the current choice
+      register: region_prompt
+      when: mullvad_region is not defined
+
+    - name: Normalize menu input
+      ansible.builtin.set_fact:
+        region_input: "{{ (mullvad_region | default(region_prompt.user_input | default(''))) | string | trim | lower }}"
+
+    - name: Resolve number or city code
+      ansible.builtin.set_fact:
+        chosen_city: "{{ region_order[(region_input | int) - 1] if (region_input | string) in ['1','2','3','4','5','6'] else (region_input or current_city) }}"
+
+    - name: Reject unknown choices before touching the gateway
+      ansible.builtin.assert:
+        that: chosen_city in relay_catalog
+        fail_msg: 'Choose a listed number or city code.'
+
+    - name: Remember the selected exit city in dom0 (not a credential)
+      ansible.builtin.copy:
+        dest: "{{ region_file }}"
+        content: "{{ chosen_city }}\n"
+        mode: '0600'
+
+    - name: Ensure the standalone Mullvad gateway exists
+      qubesos.core.qube:
+        name: "{{ vpn_target_name }}"
+        klass: StandaloneVM
+        clone_src: "{{ mullvad_template | default('fedora-44-xfce') }}"
+        state: present
+        properties:
+          label: blue
+          provides_network: true
+          netvm: "{{ mullvad_netvm | default('sys-firewall') }}"
+
+    - name: Add the gateway to this run's inventory
+      ansible.builtin.add_host:
+        name: "{{ vpn_target_name }}"
+        groups: vpn_gateways
+        selected_relay: "{{ relay_catalog[chosen_city] }}"
+      changed_when: false
+
+- name: Configure the Mullvad gateway
+  hosts: vpn_gateways
+  connection: qubes
+  strategy: qubes_proxy
+  gather_facts: false
+  tasks:
+    - name: Ensure WireGuard tools are installed
+      become: true
+      ansible.builtin.dnf:
+        name: wireguard-tools
+        state: present
+
+    - name: Protect the WireGuard key directory
+      become: true
+      ansible.builtin.file:
+        path: /etc/wireguard
+        state: directory
+        owner: root
+        group: root
+        mode: '0700'
+
+    - name: Generate the gateway key locally if absent
+      become: true
+      ansible.builtin.shell: |
+        set -eu
+        umask 077
+        cd /etc/wireguard
+        tmp=$(mktemp .mullvad-key.XXXXXXXX)
+        trap 'rm -f -- "$tmp"' EXIT
+        wg genkey > "$tmp"
+        wg pubkey < "$tmp" > /dev/null
+        ln -- "$tmp" mullvad.key
+      args:
+        executable: /bin/bash
+        creates: /etc/wireguard/mullvad.key
+      no_log: true
+
+    - name: Ensure only root can read or write the private key
+      become: true
+      ansible.builtin.file:
+        path: /etc/wireguard/mullvad.key
+        state: file
+        owner: root
+        group: root
+        mode: '0600'
+
+    - name: Verify the gateway key without returning it
+      become: true
+      ansible.builtin.shell: wg pubkey < /etc/wireguard/mullvad.key > /dev/null
+      changed_when: false
+      no_log: true
+
+    - name: Set up downstream leak protection and optional enrolled tunnel
+      become: true
+      block:
+        - name: Install gateway forwarding and DNS rules
+          ansible.builtin.copy:
+            dest: /etc/mullvad-guard.nft
+            mode: '0644'
+            validate: /usr/sbin/nft -c -f %s
+            content: |
+              add table inet mullvad_guard
+              delete table inet mullvad_guard
+              table inet mullvad_guard {
+                chain forward {
+                  type filter hook forward priority -20; policy drop;
+                  iifname "vif*" oifname "wg-mullvad" meta nfproto ipv4 counter accept
+                  iifname "wg-mullvad" oifname "vif*" meta nfproto ipv4 ct state established,related counter accept
+                }
+                chain input {
+                  type filter hook input priority -20; policy accept;
+                  iifname "vif*" counter drop
+                }
+                chain dns {
+                  type nat hook prerouting priority -120; policy accept;
+                  iifname "vif*" meta l4proto { tcp, udp } th dport 53 dnat ip to 10.64.0.1
+                }
+                chain nat {
+                  type nat hook postrouting priority 90; policy accept;
+                  oifname "wg-mullvad" meta nfproto ipv4 masquerade
+                }
+              }
+          register: guard_rules
+
+        - name: Install the early guard unit
+          ansible.builtin.copy:
+            dest: /etc/systemd/system/mullvad-guard.service
+            mode: '0644'
+            content: |
+              [Unit]
+              Description=Block downstream forwarding outside Mullvad
+              DefaultDependencies=no
+              After=local-fs.target
+              Before=network-pre.target qubes-network.service shutdown.target
+              Conflicts=shutdown.target
+              [Service]
+              Type=oneshot
+              RemainAfterExit=yes
+              ExecStart=/usr/sbin/nft -f /etc/mullvad-guard.nft
+              ExecReload=/usr/sbin/nft -f /etc/mullvad-guard.nft
+              [Install]
+              WantedBy=network-pre.target
+        - name: Create dependency directory for Qubes network forwarding
+          ansible.builtin.file:
+            path: /etc/systemd/system/qubes-network.service.d
+            state: directory
+            mode: '0755'
+
+        - name: Require the guard before Qubes enables forwarding
+          ansible.builtin.copy:
+            dest: /etc/systemd/system/qubes-network.service.d/20-mullvad.conf
+            mode: '0644'
+            content: |
+              [Unit]
+              Requires=mullvad-guard.service
+              After=mullvad-guard.service
+
+        - name: Load and enable the guard independently of WireGuard
+          ansible.builtin.systemd_service:
+            name: mullvad-guard.service
+            daemon_reload: true
+            enabled: true
+            state: "{{ 'restarted' if guard_rules.changed else 'started' }}"
+
+        - name: Install gateway-local enrollment helper (no embedded secrets)
+          ansible.builtin.copy:
+            dest: /usr/local/sbin/mullvad-enroll
+            owner: root
+            group: root
+            mode: '0700'
+            content: |
+              #!/usr/bin/python3 -I
+              import ipaddress, os, re, subprocess, sys, tempfile
+              from pathlib import Path
+              from urllib import error, parse, request
+
+              class NoRedirect(request.HTTPRedirectHandler):
+                  def redirect_request(self, *args):
+                      return None
+
+              def assigned_ipv4(response):
+                  nets = [ipaddress.ip_interface(x.strip()) for x in response.strip().split(',')]
+                  ips = [x for x in nets if x.version == 4 and x.network.prefixlen == 32]
+                  if len(ips) != 1:
+                      raise ValueError('Expected one tunnel IPv4 address')
+                  return str(ips[0])
+
+              def main():
+                  dest = Path('/etc/wireguard/mullvad-address-v4')
+                  if sys.argv[1:] == ['--check']:
+                      if not dest.is_file():
+                          return 10
+                      assigned_ipv4(dest.read_text())
+                      return 0
+                  if sys.argv[1:] or dest.exists():
+                      return 1
+                  account = sys.stdin.buffer.read(64).decode('ascii').strip()
+                  if not re.fullmatch(r'[0-9]{16}', account):
+                      raise ValueError('Invalid account format')
+                  with open('/etc/wireguard/mullvad.key', 'rb') as f:
+                      pub = subprocess.check_output(['/usr/bin/wg', 'pubkey'], stdin=f).decode('ascii').strip()
+                  body = parse.urlencode({'account': account, 'pubkey': pub}).encode('ascii')
+                  client = request.build_opener(request.ProxyHandler({}), NoRedirect())
+                  with client.open('https://api.mullvad.net/wg/', data=body, timeout=30) as reply:
+                      addr = assigned_ipv4(reply.read(513).decode('ascii'))
+                  with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as f:
+                      f.write((addr + '\n').encode('ascii'))
+                  os.replace(f.name, dest)
+                  return 0
+
+              if __name__ == '__main__':
+                  try:
+                      sys.exit(main())
+                  except error.HTTPError as e:
+                      sys.exit('Mullvad enrollment returned HTTP %d' % e.code)
+                  except Exception:
+                      sys.exit('Enrollment failed; check connectivity, account, and device limit.')
+
+- name: Enroll the gateway once with an interactive dom0 prompt
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Check whether the gateway already has an assigned address
+      ansible.builtin.command:
+        argv:
+          - qvm-run
+          - --pass-io
+          - "{{ vpn_target_name }}"
+          - sudo -n /usr/local/sbin/mullvad-enroll --check
+      register: enrollment_check
+      changed_when: false
+      failed_when: enrollment_check.rc not in [0, 10]
+
+    - name: Register the gateway only if enrollment is missing
+      when: enrollment_check.rc == 10
+      no_log: true
+      block:
+        - name: Ask for the Mullvad account number in this terminal
+          ansible.builtin.pause:
+            prompt: 'Mullvad account number (16 digits without spaces; input hidden)'
+            echo: false
+          register: mullvad_prompt
+
+        - name: Check that the input contains exactly 16 digits
+          ansible.builtin.assert:
+            that:
+              - mullvad_prompt.user_input is string
+              - mullvad_prompt.user_input is match('^[0-9]{16}$')
+            quiet: true
+
+        - name: Supply the account only on the gateway helper's standard input
+          ansible.builtin.command:
+            argv:
+              - qvm-run
+              - --pass-io
+              - "{{ vpn_target_name }}"
+              - sudo -n /usr/local/sbin/mullvad-enroll
+            stdin: "{{ mullvad_prompt.user_input }}"
+            stdin_add_newline: false
+
+    - name: Confirm the upstream qube is enforcing Qubes firewall updates
+      ansible.builtin.command:
+        argv:
+          - qvm-run
+          - --pass-io
+          - "{{ mullvad_netvm | default('sys-firewall') }}"
+          - systemctl is-active --quiet qubes-firewall.service
+      changed_when: false
+
+    - name: Restrict the gateway's upstream policy to the selected WireGuard endpoint
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -I
+          - -c
+          - |
+            import ipaddress, sys
+            import qubesadmin
+            from qubesadmin.firewall import Rule
+            name, upstream, ip = sys.argv[1:]
+            vm = qubesadmin.Qubes().domains[name]
+            if vm.klass != 'StandaloneVM' or str(vm.netvm) != upstream:
+                raise SystemExit('Not the expected standalone gateway and upstream')
+            rules = [Rule(None, action='accept', proto='udp',
+                          dsthost=str(ipaddress.IPv4Address(ip)), dstports=51820),
+                     Rule(None, action='drop')]
+            fw = vm.firewall
+            if fw.rules != rules:
+                fw.rules = rules  # Single Admin API write, no permissive reset.
+                fw.load_rules()
+                if fw.rules != rules:
+                    raise SystemExit('Firewall policy readback did not match')
+                print('updated')
+            else:
+                print('unchanged')
+          - "{{ vpn_target_name }}"
+          - "{{ mullvad_netvm | default('sys-firewall') }}"
+          - "{{ hostvars[vpn_target_name].selected_relay.ip }}"
+      register: endpoint_policy
+      changed_when: endpoint_policy.stdout == 'updated'
+
+- name: Apply enrolled tunnel for the selected city
+  hosts: vpn_gateways
+  connection: qubes
+  strategy: qubes_proxy
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Look for the IPv4 address assigned by Mullvad during enrollment
+      ansible.builtin.stat:
+        path: /etc/wireguard/mullvad-address-v4
+        get_checksum: false
+        get_mime: false
+      register: address_file
+
+    - name: Validate the assigned address (one IPv4 address, with or without /32)
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -c
+          - |
+            import ipaddress, pathlib
+            s = pathlib.Path('/etc/wireguard/mullvad-address-v4').read_text().strip()
+            a = ipaddress.IPv4Interface(s)
+            if a.network.prefixlen != 32:
+                raise SystemExit('Expected one Mullvad IPv4 address, optionally ending in /32')
+            print(a)
+      changed_when: false
+      when: address_file.stat.isreg | default(false)
+      register: tunnel_address
+
+    - name: Configure the selected peer without copying the private key
+      ansible.builtin.copy:
+        dest: /etc/wireguard/wg-mullvad.conf
+        owner: root
+        group: root
+        mode: '0600'
+        content: |
+          [Interface]
+          Address = {{ tunnel_address.stdout }}
+          PostUp = wg set %i private-key /etc/wireguard/mullvad.key
+
+          [Peer]
+          PublicKey = {{ selected_relay.key }}
+          Endpoint = {{ selected_relay.ip }}:51820
+          AllowedIPs = 0.0.0.0/0
+      when: address_file.stat.isreg | default(false)
+      register: relay_config
+
+    - name: Check for the enrolled gateway configuration (never read it back)
+      ansible.builtin.stat:
+        path: /etc/wireguard/wg-mullvad.conf
+        get_checksum: false
+        get_mime: false
+      register: enrolled
+
+    - name: Start the tunnel only when locally provisioned
+      ansible.builtin.systemd_service:
+        name: wg-quick@wg-mullvad.service
+        enabled: true
+        state: "{{ 'restarted' if relay_config.changed else 'started' }}"
+      when: enrolled.stat.isreg | default(false)
