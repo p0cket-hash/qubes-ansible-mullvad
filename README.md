@@ -1,5 +1,7 @@
 # Mullvad WireGuard gateway for Qubes OS
 
+(The docs and part of the playbook code are AI generated)
+
 `mullvad.yml` creates `sys-mullvad-vpn`, a Fedora StandaloneVM that provides network access through Mullvad. To use it, set an AppVM's **NetVM** (the qube that provides its network connection) to `sys-mullvad-vpn`. The playbook does not change any AppVM's NetVM or the system-wide default. With the default settings, the network path is:
 
 ```text
